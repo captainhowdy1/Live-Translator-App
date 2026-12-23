@@ -46,8 +46,8 @@
 
                     <TextView
                         style="@style/Puente.Display"
-                        android:text="Puente"
-                        android:textSize="28sp" />
+                        android:text="@string/app_name"
+                        android:textSize="21sp" />
 
                     <TextView
                         android:layout_width="wrap_content"
@@ -273,6 +273,19 @@
                 android:layout_weight="1"
                 android:minHeight="24dp" />
 
+            <CheckBox
+                android:id="@+id/offline"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:saveEnabled="false"
+                android:text="Offline speech only (Android 12+)" />
+            <CheckBox
+                android:id="@+id/appLock"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:saveEnabled="false"
+                android:text="Require biometrics or screen lock to open" />
             <Button
                 android:id="@+id/startBtn"
                 android:layout_width="match_parent"
@@ -286,7 +299,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:gravity="center"
-                android:text="Uses your microphone while running. Live only — nothing is recorded or saved."
+                android:text="Models may download first. Turning offline speech off allows speech services to send audio or text online."
                 android:textColor="@color/neutral700"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -313,7 +326,7 @@
                 style="@style/Puente.Display"
                 android:layout_width="0dp"
                 android:layout_weight="1"
-                android:text="Puente"
+                android:text="@string/app_name"
                 android:textSize="22sp" />
 
             <Button

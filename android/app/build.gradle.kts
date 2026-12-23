@@ -11,16 +11,18 @@ android {
         applicationId = "com.puente.translator"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
         release {
+            // The signing step takes place outside Gradle.
             isMinifyEnabled = false
-            // Signed with the debug key so the release APK installs without extra setup.
-            // For public sharing, create your own key (see BUILD_GUIDE.md, step 5).
-            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
