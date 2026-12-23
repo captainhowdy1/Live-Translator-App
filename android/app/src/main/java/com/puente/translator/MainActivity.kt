@@ -1,6 +1,11 @@
 package com.puente.translator
 
 import android.Manifest
+import android.hardware.biometrics.BiometricPrompt
+import android.hardware.biometrics.BiometricManager.Authenticators
+import android.os.Build
+import android.os.CancellationSignal
+import android.widget.CheckBox
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
@@ -92,9 +97,66 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var translateBtn: Button
     private lateinit var replayBtn: Button
 
+    private val prefs by lazy { getSharedPreferences("privacy", MODE_PRIVATE) }
+    private val offline get() = findViewById<CheckBox>(R.id.offline).isChecked
+    private var prompt: CancellationSignal? = null
+
+    private fun authenticate(success: () -> Unit, cancel: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) return cancel()
+        val signal = CancellationSignal()
+        prompt = signal
+        BiometricPrompt.Builder(this)
+            .setTitle("Easy Dispatch Translator")
+            .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG or Authenticators.DEVICE_CREDENTIAL)
+            .build().authenticate(signal, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    if (prompt !== signal) return
+                    prompt = null
+                    success()
+                }
+                override fun onAuthenticationError(code: Int, message: CharSequence) {
+                    if (prompt !== signal) return
+                    prompt = null
+                    cancel()
+                }
+            })
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val root = findViewById<View>(R.id.root)
+        if (prefs.getBoolean("locked", false)) {
+            root.visibility = View.INVISIBLE
+            authenticate({ root.visibility = View.VISIBLE }, { finish() })
+        }
+    }
+
+    override fun onStop() {
+        val pending = prompt
+        prompt = null
+        pending?.cancel()
+        if (status != Status.IDLE) endSession(null) else stopSpeaking()
+        findViewById<CheckBox>(R.id.offline).isChecked = true
+        if (prefs.getBoolean("locked", false)) findViewById<View>(R.id.root).visibility = View.INVISIBLE
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_main)
+        findViewById<CheckBox>(R.id.appLock).apply {
+            if (Build.VERSION.SDK_INT < 30) visibility = View.GONE
+            isChecked = prefs.getBoolean("locked", false)
+            setOnClickListener {
+                val requested = isChecked
+                isChecked = !requested
+                authenticate({
+                    prefs.edit().putBoolean("locked", requested).apply()
+                    isChecked = requested
+                }, { showError("Lock unchanged. Check your device screen lock and try again.") })
+            }
+        }
 
         val root = findViewById<View>(R.id.root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
@@ -181,24 +243,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 ui.post { utteranceId?.let { ttsCallbacks.remove(it)?.invoke() } }
             }
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { onDone(utteranceId) }
-            override fun onError(utteranceId: String?, errorCode: Int) { onDone(utteranceId) }
+            override fun onError(utteranceId: String?) {
+                ui.post { if (utteranceId != null && ttsCallbacks.remove(utteranceId) != null) voiceError() }
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) { onError(utteranceId) }
         })
     }
 
     private fun speak(text: String, lang: Lang, then: () -> Unit) {
         val t = tts
         if (t == null || !ttsReady) {
-            ui.postDelayed({ then() }, 300)
+            voiceError()
             return
         }
-        applyVoice(t, lang)
+        if (!applyVoice(t, lang)) {
+            val msg = "Install an offline " + lang.name + " voice in Android text-to-speech settings."
+            if (status == Status.IDLE) showError(msg) else endSession(msg)
+            return
+        }
         val id = "u" + (++utterSeq)
         ttsCallbacks[id] = then
         if (t.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) {
             ttsCallbacks.remove(id)
-            ui.post { then() }
+            voiceError()
         }
+    }
+
+    private fun voiceError() {
+        val msg = "Voice playback unavailable. Check Android speech settings and try again."
+        if (status == Status.IDLE) showError(msg) else endSession(msg)
     }
 
     private fun stopSpeaking() {
@@ -206,7 +279,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts?.stop()
     }
 
-    private fun applyVoice(t: TextToSpeech, lang: Lang) {
+    private fun applyVoice(t: TextToSpeech, lang: Lang): Boolean {
         t.setLanguage(lang.locale)
         val wantMale = maleSwitch.isChecked
         val all: Set<Voice> = try {
@@ -215,17 +288,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             emptySet()
         }
         val candidates = all.filter { v ->
-            v.locale.language == lang.locale.language &&
+            (!offline || !v.isNetworkConnectionRequired) &&
+                v.locale.language == lang.locale.language &&
                 v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
         }
         if (candidates.isEmpty()) {
             t.setPitch(if (wantMale) 0.85f else 1f)
-            return
+            return !offline
         }
         val sorted = candidates.sortedByDescending { score(it, lang, wantMale) }
         val v = sorted[voiceOffset % sorted.size]
-        t.setVoice(v)
+        if (t.setVoice(v) != TextToSpeech.SUCCESS) return !offline
         t.setPitch(if (wantMale && !looksMale(v)) 0.85f else 1f)
+        return !offline || t.voice == v
     }
 
     private fun looksMale(v: Voice): Boolean {
@@ -274,7 +349,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             showError("Pick two different languages.")
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        if (offline && (Build.VERSION.SDK_INT < 31 || !SpeechRecognizer.isOnDeviceRecognitionAvailable(this))) {
+            showError("Offline recognition unavailable. Install speech packs or explicitly turn off offline speech.")
+            return
+        }
+        if (!offline && !SpeechRecognizer.isRecognitionAvailable(this)) {
             showError("Speech recognition isn't available on this device. Make sure the Google app is installed and enabled.")
             return
         }
@@ -289,7 +368,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_MIC) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) beginSession()
-            else showError("Microphone permission is needed. Allow it in Settings › Apps › Puente › Permissions.")
+            else showError("Microphone permission is needed. Allow it in Settings › Apps › Easy Dispatch Translator › Permissions.")
         }
     }
 
@@ -396,7 +475,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         partialText.text = ""
         setStatus(Status.LISTENING)
         val token = session
-        val sr = SpeechRecognizer.createSpeechRecognizer(this)
+        val sr = try {
+            if (!offline) SpeechRecognizer.createSpeechRecognizer(this)
+            else if (Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            else return endSession("Offline speech requires Android 12 or later.")
+        } catch (_: RuntimeException) {
+            return endSession("Speech recognition unavailable. Check installed speech packs.")
+        }
         recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -429,8 +514,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             override fun onError(error: Int) {
                 if (token != session || recognizer !== sr || status != Status.LISTENING) return
                 when (error) {
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER, SpeechRecognizer.ERROR_CLIENT,
+                    SpeechRecognizer.ERROR_AUDIO, SpeechRecognizer.ERROR_TOO_MANY_REQUESTS ->
+                        endSession("Recognition failed. Check your microphone and installed speech languages.")
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                        endSession("Microphone permission is needed. Allow it in Settings › Apps › Puente › Permissions.")
+                        endSession("Microphone permission is needed. Allow it in Settings › Apps › Easy Dispatch Translator › Permissions.")
                     SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
                         addEntry("Notice", "Speech recognition for " + lang.name + " isn't available on this phone yet.", true)
                         togglePause()
@@ -450,7 +539,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
-        sr.startListening(intent)
+        try {
+            sr.startListening(intent)
+        } catch (_: RuntimeException) {
+            endSession("Cannot start recognition. Check microphone access and speech packs.")
+        }
     }
 
     private fun relisten(token: Int) {
@@ -550,6 +643,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         destroyRecognizer()
         stopSpeaking()
         stopPulse()
+        lastPartial = ""
+        lastSpoken = null
+        partialText.text = ""
+        while (transcript.childCount > 2) transcript.removeViewAt(2)
         status = Status.IDLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         sessionView.visibility = View.GONE
@@ -648,11 +745,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         private const val INTRO_EN =
             "Hello. A live translation agent has been started. Speak naturally and pause briefly when you finish; " +
-                "I will then repeat what was said in the other language. This is live only, and nothing is recorded. You may begin."
+                "I will then repeat what was said in the other language. You may begin."
 
         private const val INTRO_ES =
             "Hola. Se ha activado un traductor en vivo. Hable con naturalidad y haga una pausa breve al terminar; " +
-                "entonces repetiré lo dicho en el otro idioma. Esto es en vivo y nada queda grabado. Puede comenzar."
+                "entonces repetiré lo dicho en el otro idioma. Puede comenzar."
 
         // Google text-to-speech voice IDs that are male (best effort; "Try a voice" lets you cycle).
         private val KNOWN_MALE = listOf(
